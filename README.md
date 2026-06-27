@@ -1,7 +1,9 @@
 # VZLA_DEDUP
 Limpiemos los registros en esta crisis.
 
-Venezuela necesita una base de datos centralizada y de confianza de personas desaparecidas, necesidades activas e infraestructura afectada. Hay docenas de páginas con información valiosa pero fragmentada, duplicada y sin verificar. Este proyecto la consolida, la deduplica y la expone via API segura para que cualquier desarrollador pueda construir encima soluciones humanitarias.
+Tras los terremotos del 24 de junio, miles de familias buscan a sus seres queridos en decenas de páginas distintas: grupos de WhatsApp, publicaciones de hospitales, redes sociales. La misma persona aparece en cuatro lugares con cuatro nombres distintos. Nadie sabe cuál es la información correcta ni cuál está desactualizada.
+
+Este proyecto recolecta esos registros dispersos, los unifica en una sola base de datos limpia, deduplicada y consultable, y los expone via API segura para que cualquier desarrollador pueda construir encima soluciones humanitarias.
 
 → [Documentación](https://docs.google.com/document/d/1RzTa_bjouoZrjoS-fo1ojqUxjaTYy_w5Fg6Ad3fX8TU/edit?usp=sharing) · [Contribuir](./CONTRIBUTING.md) · [Reportar un problema](../../issues)
 
@@ -51,6 +53,73 @@ shared/                     → Configuración y storage compartido (Completado)
 │   └── sync_db.py          → Cargador/Sincronizador masivo de JSONL a DB relacional
 verification/               → Módulo de verificación en campo (próximamente)
 ```
+
+---
+
+## Arquitectura del pipeline
+
+El siguiente diagrama muestra el flujo completo de datos: desde las fuentes originales hasta la base de datos, pasando por adapters, parsers, modelos tipados y los módulos de limpieza compartida.
+
+![Arquitectura del pipeline](./docs/pipeline.svg)
+
+> Fuente editable: [`docs/pipeline.dot`](./docs/pipeline.dot) (Graphviz)
+
+---
+
+## Pipeline en detalle
+
+El pipeline tiene cuatro capas secuenciales. Las dos primeras forman la **recolección**; las dos últimas son la **limpieza**, completamente independiente y reutilizable cuando el sistema pase a recibir datos de fuentes externas en vez de scrapearlos.
+
+### Adapters
+
+Cada tipo de fuente tiene un adapter dedicado que se encarga exclusivamente del fetch. El output de todos es siempre el mismo: el contenido raw de la fuente, sin procesar.
+
+| Fuente | Adapter |
+|--------|---------|
+| WebApps con JS dinámico | Playwright |
+| HTML estático | BeautifulSoup |
+| APIs / JSON | httpx |
+| PDFs y archivos manuales | pdfplumber |
+
+### Parsers
+
+Cada fuente tiene un parser específico que implementa una interfaz común. El parser recibe el raw del adapter y produce una entidad tipada: `Person`, `AcopioCenter` o `Event`. El parser conoce la estructura de su fuente: qué campo es el nombre, qué campo es la cédula, qué status mapea a qué enum.
+
+La configuración de fuentes (URL, tipo, parser asignado, trust_tier) vive en un YAML. **Agregar una fuente nueva requiere únicamente escribir un parser nuevo. El resto del pipeline no cambia.**
+
+### Limpieza
+
+La limpieza opera sobre entidades tipadas, no sobre texto crudo. Los módulos corren en **orden fijo** con una justificación concreta para cada posición:
+
+1. **PII** — va primero porque nunca se debe operar sobre datos sensibles en crudo más tiempo del necesario. Las cédulas y teléfonos se reemplazan por su PBKDF2 (600k iteraciones) antes de cualquier otro procesamiento. Los campos originales no se guardan.
+
+2. **Normalización** — va antes de deduplicación porque el matching necesita texto uniforme: `"JOSE LUIS"` y `"José Luis"` deben ser el mismo registro antes de comparar, no después. Cubre: unicode, tildes, mayúsculas, abreviaciones, fechas → ISO 8601, ubicaciones → normalización de nombre + llamada opcional a OpenStreetMap.
+
+3. **Deduplicación** — para eventos y centros de acopio usa un fingerprint por contenido (SHA-256 tras normalización). Para personas el problema es más difícil porque el mismo individuo puede aparecer con nombre incompleto, sin cédula o con edad aproximada:
+   - **Blocking fonético**: agrupa por fonética española (**Metaphone-ES**) + estado.
+   - **Similarity scoring**: **Jaro-Winkler** para similitud de nombres reales y códigos fonéticos con penalizaciones por discrepancias de género.
+
+4. **Validación** — corre al final, sobre datos ya limpios y deduplicados. Asigna un `confidence_score` basado en cuántos campos clave están presentes y en el `trust_tier` de la fuente.
+
+### Export
+
+La salida son tres streams JSONL independientes, listos para ingestión por DB/API:
+
+```
+persons.jsonl   →  registros de personas
+acopio.jsonl    →  centros de acopio activos
+events.jsonl    →  eventos (sismos, zonas afectadas)
+```
+
+---
+
+## Mapa de dependencias
+
+El siguiente diagrama muestra las dependencias entre los issues activos del proyecto. Úsalo como referencia para entender qué bloquea qué antes de empezar a trabajar.
+
+![Mapa de dependencias de issues](./docs/issues_graph.svg)
+
+> Fuente editable: [`docs/issues_graph.dot`](./docs/issues_graph.dot) (Graphviz)
 
 ---
 
